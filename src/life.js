@@ -1,7 +1,10 @@
 import * as THREE from 'three';
-import { TAU, T, clamp, lerp, smooth, frac, rng, vnoise3, softDot, Bucket, M, blobGeo, taperTube } from './util.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { TAU, T, clamp, lerp, smooth, frac, rng, vnoise3, softDot, Bucket, M, taperTube, uTime } from './util.js';
 import { H, edgeR, CHERRIES, POND, pondR, pondF, WATER_Y, STREAM_PTS, streamY, BAMBOO, polyDist } from './layout.js';
 import { petalGeo, flowerGeo } from './flora.js';
+import { matte, tiny, patch } from './materials.js';
+import { Puffs } from './puffs.js';
 
 /* =========================================================
    Everything that moves. Each motion is a pure function of
@@ -9,19 +12,39 @@ import { petalGeo, flowerGeo } from './flora.js';
    ========================================================= */
 const W = n => TAU * n / T; // angular speed: n full cycles per loop
 const _m = new THREE.Matrix4(), _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _e = new THREE.Euler();
+/* instances whose motion lives entirely in the vertex shader: `move` turns the attributes into
+   vec3 at (position), vec3 rot (XYZ euler) and float k (scale) for the loop time uTime */
+function drift(geo, mat, attrs, colors, move) {
+  const g = new THREE.InstancedBufferGeometry(), n = colors.length / 3;
+  g.setIndex(geo.index); g.setAttribute('position', geo.attributes.position); g.setAttribute('normal', geo.attributes.normal);
+  g.setAttribute('color', new THREE.InstancedBufferAttribute(new Float32Array(colors), 3));
+  for (const [k, v] of Object.entries(attrs)) g.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(v), v.length / n));
+  g.instanceCount = n;
+  patch(mat, 'drift' + Object.keys(attrs).join(), sh => {
+    sh.uniforms.uTime = uTime;
+    sh.vertexShader = 'uniform float uTime;\n' + Object.entries(attrs).map(([k, v]) => `attribute vec${v.length / n} ${k};\n`).join('') + sh.vertexShader
+      .replace('#include <beginnormal_vertex>', `
+        vec3 at, rot; float k;
+        ${move}
+        vec3 cr = cos(rot), sr = sin(rot);
+        mat3 R = mat3(1.0, 0.0, 0.0, 0.0, cr.x, sr.x, 0.0, -sr.x, cr.x) * mat3(cr.y, 0.0, -sr.y, 0.0, 1.0, 0.0, sr.y, 0.0, cr.y) * mat3(cr.z, sr.z, 0.0, -sr.z, cr.z, 0.0, 0.0, 0.0, 1.0);
+        vec3 objectNormal = R * normal;`)
+      .replace('#include <begin_vertex>', 'vec3 transformed = R * position * k + at;');
+  });
+  const m = new THREE.Mesh(g, mat);
+  m.frustumCulled = false; m.receiveShadow = false;
+  return m;
+}
 const withColor = g => { if (!g.attributes.color) g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 3).fill(1), 3)); return g; };
 
-export function buildLife(scene, mats, { built, water }) {
-  const anim = [], noAO = [];
+export function buildLife(scene, mats, { built, water, fog }) {
+  const anim = [];
   const R = rng(1234);
 
   /* ---------- falling cherry petals (+ a drift of petals around the island) ---------- */
   {
-    const N = 1500, geo = withColor(petalGeo());
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.7, emissive: 0x5a1a33, emissiveIntensity: 0.6 });
-    const im = new THREE.InstancedMesh(geo, mat, N);
-    im.castShadow = false; im.frustumCulled = false;
-    const P = [];
+    const N = 1500, from = [], to = [], beat = [], spin = [], tint = [];
+    const mat = tiny({ side: THREE.DoubleSide, emissive: 0x5a1a33, emissiveIntensity: 0.6 });
     const cols = [0xffc9d8, 0xffb3c8, 0xffe3eb, 0xf9a2bd, 0xffffff];
     for (let i = 0; i < N; i++) {
       const air = i < N * 0.32;
@@ -44,64 +67,61 @@ export function buildLife(scene, mats, { built, water }) {
         if (pondF(x1, z1) < 1) y1 = WATER_Y + 0.01;
         n = 2 + Math.floor(R() * 4);
       }
-      P.push({ air, x0, y0, z0, x1, y1, z1, n, ph: R(), fl: 0.2 + R() * 0.35, k1: 2 + Math.floor(R() * 4), k2: 1 + Math.floor(R() * 3), k3: 3 + Math.floor(R() * 4), s: (air ? 0.032 : 0.05) + R() * (air ? 0.018 : 0.035), rp: R() * TAU });
-      im.setColorAt(i, new THREE.Color(cols[Math.floor(R() * cols.length)]));
+      const ph = R(), fl = 0.2 + R() * 0.35, k1 = 2 + Math.floor(R() * 4), k2 = 1 + Math.floor(R() * 3), k3 = 3 + Math.floor(R() * 4);
+      const s = (air ? 0.032 : 0.05) + R() * (air ? 0.018 : 0.035), rp = R() * TAU;
+      from.push(x0, y0, z0, n); to.push(x1, y1, z1, ph); beat.push(k1, k2, k3, fl); spin.push(rp, s, air ? 1 : 0);
+      tint.push(...new THREE.Color(cols[Math.floor(R() * cols.length)]));
     }
-    scene.add(im);
-    anim.push(t => {
-      for (let i = 0; i < N; i++) {
-        const p = P[i], u = frac(t * p.n / T + p.ph);
-        // falls for 80% of its cycle, then rests on the ground and fades
-        const f = p.air ? u : Math.min(1, u / 0.8);
-        const sw = Math.sin(TAU * p.k1 * u + p.rp) * p.fl * (1 - f * 0.3);
-        _p.set(lerp(p.x0, p.x1, f) + sw, lerp(p.y0, p.y1, p.air ? f : 1 - (1 - f) ** 1.15), lerp(p.z0, p.z1, f) + Math.cos(TAU * p.k2 * u + p.rp) * p.fl * 0.6);
-        const land = !p.air && u > 0.8;
-        if (land) _e.set(0, p.rp, 0); else _e.set(TAU * p.k3 * u + p.rp, TAU * p.k2 * u, Math.sin(TAU * p.k1 * u) * 1.2);
-        _q.setFromEuler(_e);
-        const k = p.s * smooth(0, 0.04, u) * (1 - smooth(p.air ? 0.9 : 0.94, 1, u));
-        im.setMatrixAt(i, _m.compose(_p, _q, _s.set(k, k, k)));
-      }
-      im.instanceMatrix.needsUpdate = true;
-    });
-    noAO.push(im);
+    scene.add(drift(petalGeo(), mat, { aFrom: from, aTo: to, aBeat: beat, aSpin: spin }, tint, `
+      float u = fract(uTime * aFrom.w / ${T.toFixed(1)} + aTo.w), air = aSpin.z, rp = aSpin.x;
+      // falls for 80% of its cycle, then rests on the ground and fades
+      float f = air > 0.5 ? u : min(1.0, u / 0.8);
+      vec3 a = ${TAU.toFixed(6)} * u * aBeat.xyz;
+      float h = air > 0.5 ? f : 1.0 - pow(1.0 - f, 1.15);
+      at = vec3(mix(aFrom.x, aTo.x, f) + sin(a.x + rp) * aBeat.w * (1.0 - f * 0.3), mix(aFrom.y, aTo.y, h), mix(aFrom.z, aTo.z, f) + cos(a.y + rp) * aBeat.w * 0.6);
+      rot = air < 0.5 && u > 0.8 ? vec3(0.0, rp, 0.0) : vec3(a.z + rp, a.y, sin(a.x) * 1.2);
+      k = aSpin.y * smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(air > 0.5 ? 0.9 : 0.94, 1.0, u));`));
   }
 
   /* ---------- koi ---------- */
   {
     const PATTERNS = ['kohaku', 'ogon', 'showa', 'kohaku', 'tancho', 'ogon', 'kohaku', 'showa', 'shiro', 'kohaku', 'ogon', 'kohaku', 'tancho', 'showa'];
     const koiMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.35, metalness: 0.05, emissive: 0x1a0a04, emissiveIntensity: 0.4 });
-    const fishes = [];
+    const fishes = [], geos = [], fish = { value: [] }, tail = { value: [] };
     PATTERNS.forEach((pat, fi) => {
       const g = koiGeo(fi * 7 + 3, pat);
-      const mesh = new THREE.Mesh(g, koiMat);
-      mesh.renderOrder = 1;
-      const base = g.attributes.position.array.slice();
+      g.setAttribute('fish', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count).fill(fi), 1));
+      geos.push(g);
       const sz = 0.75 + R() * 0.55;
-      mesh.scale.setScalar(sz);
-      scene.add(mesh);
-      fishes.push({ mesh, base, th0: R() * TAU, dir: R() < 0.5 ? -1 : 1, m: 1 + Math.floor(R() * 2), rb: 0.32 + R() * 0.38, wob: R() * TAU, depth: 0.03 + R() * 0.07, beat: 40 + Math.floor(R() * 25) });
+      fishes.push({ th0: R() * TAU, dir: R() < 0.5 ? -1 : 1, m: 1 + Math.floor(R() * 2), rb: 0.32 + R() * 0.38, wob: R() * TAU, depth: 0.03 + R() * 0.07, beat: 40 + Math.floor(R() * 25) });
+      fish.value.push(new THREE.Vector4()); tail.value.push(new THREE.Vector2(sz, 0));
     });
+    // one mesh for the whole school: the shader places each fish and bends its tail, a travelling wave
+    patch(koiMat, 'koi', sh => {
+      sh.uniforms.uFish = fish; sh.uniforms.uTail = tail;
+      sh.vertexShader = `attribute float fish; uniform vec4 uFish[${fishes.length}]; uniform vec2 uTail[${fishes.length}];\n` + sh.vertexShader
+        .replace('#include <beginnormal_vertex>', `
+          vec4 F = uFish[int(fish + 0.5)]; vec2 B = uTail[int(fish + 0.5)];
+          mat3 Y = mat3(cos(F.w), 0.0, -sin(F.w), 0.0, 1.0, 0.0, sin(F.w), 0.0, cos(F.w));
+          vec3 objectNormal = Y * normal;`)
+        .replace('#include <begin_vertex>', `
+          float bend = max(0.0, 0.2 - position.x);
+          vec3 transformed = Y * (position + vec3(0.0, 0.0, sin(B.y - position.x * 14.0) * 0.8 * bend * bend)) * B.x + F.xyz;`);
+    });
+    const school = new THREE.Mesh(mergeGeometries(geos), koiMat);
+    school.renderOrder = 1; school.frustumCulled = false;
+    scene.add(school);
     const pathAt = (f, t, out) => {
       const th = f.th0 + f.dir * W(f.m) * t;
       const r = pondR(th) * f.rb * (1 + 0.16 * Math.sin(3 * th + f.wob));
       return out.set(POND.x + Math.cos(th) * r, WATER_Y - f.depth, POND.z + Math.sin(th) * r);
     };
     const a = new THREE.Vector3(), b = new THREE.Vector3();
-    anim.push(t => {
-      for (const f of fishes) {
-        pathAt(f, t, a); pathAt(f, t + 0.05, b);
-        f.mesh.position.copy(a);
-        const yaw = Math.atan2(-(b.z - a.z), b.x - a.x);
-        f.mesh.rotation.set(0, yaw, 0);
-        // tail beat: a travelling wave that grows toward the tail
-        const p = f.mesh.geometry.attributes.position, arr = p.array, ph = W(f.beat) * t;
-        for (let i = 0; i < arr.length; i += 3) {
-          const x = f.base[i], k = Math.max(0, 0.2 - x);
-          arr[i + 2] = f.base[i + 2] + Math.sin(ph - x * 14) * 0.25 * k * k * 3.2;
-        }
-        p.needsUpdate = true;
-      }
-    });
+    anim.push(t => fishes.forEach((f, i) => {
+      pathAt(f, t, a); pathAt(f, t + 0.05, b);
+      fish.value[i].set(a.x, a.y, a.z, Math.atan2(-(b.z - a.z), b.x - a.x));
+      tail.value[i].y = W(f.beat) * t;
+    }));
   }
 
   /* ---------- lily pads + water lilies, and petals floating on the water ---------- */
@@ -122,30 +142,29 @@ export function buildLife(scene, mats, { built, water }) {
     B.build(scene, mats, { noShadow: ['glow'] });
 
     const geo = withColor(petalGeo());
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.6, emissive: 0x5a1a33, emissiveIntensity: 0.5 });
-    const NP = 520, NS = 170, im = new THREE.InstancedMesh(geo, mat, NP + NS);
+    const mat = tiny({ side: THREE.DoubleSide, emissive: 0x5a1a33, emissiveIntensity: 0.5 });
+    const NP = 520, NS = 170, im = new THREE.InstancedMesh(geo, mat, NS);
     im.frustumCulled = false;
-    const P = [];
+    const spot = [], turn = [], tint = [];
     for (let i = 0; i < NP; i++) {
       let x, z;
       do { const th = R() * TAU, rr = pondR(th) * Math.sqrt(R()) * 0.97; x = POND.x + Math.cos(th) * rr; z = POND.z + Math.sin(th) * rr; } while (pondF(x, z) > 0.97);
-      P.push({ x, z, ph: R() * TAU, r: 0.05 + R() * 0.12, rot: R() * TAU, s: 0.045 + R() * 0.03 });
-      im.setColorAt(i, new THREE.Color([0xffd3df, 0xffc0d0, 0xffe8ee][i % 3]));
+      spot.push(x, z, R() * TAU, 0.05 + R() * 0.12); turn.push(R() * TAU, 0.045 + R() * 0.03);
+      tint.push(...new THREE.Color([0xffd3df, 0xffc0d0, 0xffe8ee][i % 3]));
     }
+    const still = tiny({ side: THREE.DoubleSide, emissive: 0x5a1a33, emissiveIntensity: 0.5 });
+    scene.add(drift(geo, still, { aSpot: spot, aTurn: turn }, tint, `
+      float w = uTime * ${W(1).toFixed(6)} + aSpot.z;
+      at = vec3(aSpot.x + sin(w) * aSpot.w, ${(WATER_Y + 0.006).toFixed(4)}, aSpot.y + cos(w) * aSpot.w * 0.7);
+      rot = vec3(0.0, aTurn.x + sin(w) * 0.4, 0.0); k = aTurn.y;`));
     // stream path up to the lip, then down the fall
     let last = 0;
     for (let i = 0; i < STREAM_PTS.length; i++) { const p = STREAM_PTS[i]; if (Math.hypot(p.x, p.z) > edgeR(Math.atan2(p.z, p.x)) - 0.05) break; last = i; }
     const S = [];
-    for (let i = 0; i < NS; i++) { S.push({ ph: R(), n: 3 + Math.floor(R() * 4), o: (R() - 0.5) * 0.7, s: 0.045 + R() * 0.03, rot: R() * TAU }); im.setColorAt(NP + i, new THREE.Color([0xffd3df, 0xffc0d0, 0xffe8ee][i % 3])); }
+    for (let i = 0; i < NS; i++) { S.push({ ph: R(), n: 3 + Math.floor(R() * 4), o: (R() - 0.5) * 0.7, s: 0.045 + R() * 0.03, rot: R() * TAU }); im.setColorAt(i, new THREE.Color([0xffd3df, 0xffc0d0, 0xffe8ee][i % 3])); }
     scene.add(im);
     const lip = water.lip, out = water.out;
     anim.push(t => {
-      for (let i = 0; i < NP; i++) {
-        const p = P[i];
-        _p.set(p.x + Math.sin(W(1) * t + p.ph) * p.r, WATER_Y + 0.006, p.z + Math.cos(W(1) * t + p.ph) * p.r * 0.7);
-        _q.setFromEuler(_e.set(0, p.rot + Math.sin(W(1) * t + p.ph) * 0.4, 0));
-        im.setMatrixAt(i, _m.compose(_p, _q, _s.set(p.s, p.s, p.s)));
-      }
       for (let i = 0; i < NS; i++) {
         const p = S[i], u = frac(t * p.n / T + p.ph);
         let k = p.s;
@@ -164,11 +183,10 @@ export function buildLife(scene, mats, { built, water }) {
           k *= 1 - smooth(0.7, 1, v);
         }
         k *= smooth(0, 0.03, u);
-        im.setMatrixAt(NP + i, _m.compose(_p, _q, _s.set(k, k, k)));
+        im.setMatrixAt(i, _m.compose(_p, _q, _s.set(k, k, k)));
       }
       im.instanceMatrix.needsUpdate = true;
     });
-    noAO.push(im);
   }
 
   /* ---------- fireflies ---------- */
@@ -197,12 +215,11 @@ export function buildLife(scene, mats, { built, water }) {
       }
       im.instanceMatrix.needsUpdate = true;
     });
-    noAO.push(im);
   }
 
   /* ---------- cranes circling the island ---------- */
   {
-    const white = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, emissive: 0x24284a, emissiveIntensity: 0.5, side: THREE.DoubleSide });
+    const white = matte({ emissive: 0x24284a, emissiveIntensity: 0.5, side: THREE.DoubleSide });
     for (let i = 0; i < 3; i++) {
       const bird = crane(white);
       scene.add(bird.g);
@@ -225,21 +242,18 @@ export function buildLife(scene, mats, { built, water }) {
   /* ---------- incense smoke ---------- */
   {
     const tex = softDot(64, [[0, 'rgba(255,255,255,0.9)'], [0.5, 'rgba(255,255,255,0.35)'], [1, 'rgba(255,255,255,0)']]);
-    const N = 28, puffs = [];
-    for (let i = 0; i < N; i++) {
-      const m = new THREE.SpriteMaterial({ map: tex, color: 0xc9c4e8, transparent: true, depthWrite: false, opacity: 0 });
-      const s = new THREE.Sprite(m); scene.add(s); puffs.push({ s, ph: i / N, j: R() * TAU });
-      noAO.push(s);
-    }
+    const N = 28, ph = [], j = [], smoke = new Puffs(N, tex, fog), tint = new THREE.Color(0xc9c4e8);
+    for (let i = 0; i < N; i++) { ph.push(i / N); j.push(R() * TAU); }
+    scene.add(smoke);
     const c = built.censer;
     anim.push(t => {
-      for (const p of puffs) {
-        const u = frac(t * 3 / T + p.ph);
-        const sw = Math.sin(TAU * u * 1.5 + p.j) * 0.18 * u;
-        p.s.position.set(c.x + sw + u * 0.5, c.y + u * 2.6, c.z + Math.cos(TAU * u + p.j) * 0.15 * u + u * 0.25);
-        p.s.scale.setScalar(0.12 + u * 0.9);
-        p.s.material.opacity = 0.32 * smooth(0, 0.1, u) * (1 - u);
+      for (let i = 0; i < N; i++) {
+        const u = frac(t * 3 / T + ph[i]);
+        const sw = Math.sin(TAU * u * 1.5 + j[i]) * 0.18 * u;
+        _p.set(c.x + sw + u * 0.5, c.y + u * 2.6, c.z + Math.cos(TAU * u + j[i]) * 0.15 * u + u * 0.25);
+        smoke.put(i, _p, 0.12 + u * 0.9, tint, 0.32 * smooth(0, 0.1, u) * (1 - u));
       }
+      smoke.commit(N);
     });
   }
 
@@ -247,7 +261,7 @@ export function buildLife(scene, mats, { built, water }) {
   {
     const ring = new THREE.RingGeometry(0.92, 1, 48).rotateX(-Math.PI / 2);
     const rings = [];
-    const mk = () => { const m = new THREE.Mesh(ring, new THREE.MeshBasicMaterial({ color: 0xcfe6ff, transparent: true, opacity: 0, depthWrite: false })); m.renderOrder = 4; scene.add(m); noAO.push(m); return m; };
+    const mk = () => { const m = new THREE.Mesh(ring, new THREE.MeshBasicMaterial({ color: 0xcfe6ff, transparent: true, opacity: 0, depthWrite: false })); m.renderOrder = 4; scene.add(m); return m; };
     const sh = built.shishi;
     const pour = new THREE.Vector3(sh.mouth.x, WATER_Y + 0.005, sh.mouth.z);
     const sR = [mk(), mk(), mk()];
@@ -280,13 +294,11 @@ export function buildLife(scene, mats, { built, water }) {
     im.frustumCulled = false;
     const D = [];
     for (let i = 0; i < N; i++) D.push({ ph: R(), n: 3 + Math.floor(R() * 5), o: (R() - 0.5) * 1.4, sp: (R() - 0.5) * 0.6, k: 0.6 + R() * 1.2 });
-    scene.add(im); noAO.push(im);
+    scene.add(im);
     const tex = softDot(64);
-    const mist = [];
-    for (let i = 0; i < 16; i++) {
-      const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: 0xa8c4ff, transparent: true, opacity: 0, depthWrite: false }));
-      scene.add(s); noAO.push(s); mist.push({ s, ph: i / 16, j: R() });
-    }
+    const mist = [], fogs = new Puffs(16, tex, fog), tint = new THREE.Color(0xa8c4ff);
+    for (let i = 0; i < 16; i++) mist.push({ ph: i / 16, j: R() });
+    scene.add(fogs);
     anim.push(t => {
       for (let i = 0; i < N; i++) {
         const d = D[i], u = frac(t * d.n / T + d.ph), dd = u * u * 13;
@@ -297,18 +309,18 @@ export function buildLife(scene, mats, { built, water }) {
         im.setMatrixAt(i, _m.compose(_p, _q.identity(), _s.set(k, k * 2.2, k)));
       }
       im.instanceMatrix.needsUpdate = true;
-      for (const m of mist) {
+      mist.forEach((m, i) => {
         const u = frac(t * 2 / T + m.ph);
-        m.s.position.copy(lip).addScaledVector(out, 1.6 + u * 1.5);
-        m.s.position.y = lip.y - 3 - m.j * 6 - u * 1.5;
-        m.s.position.x += -out.z * (m.j - 0.5) * 2; m.s.position.z += out.x * (m.j - 0.5) * 2;
-        m.s.scale.setScalar(1.4 + u * 2.5);
-        m.s.material.opacity = 0.14 * Math.sin(Math.PI * u);
-      }
+        _p.copy(lip).addScaledVector(out, 1.6 + u * 1.5);
+        _p.y = lip.y - 3 - m.j * 6 - u * 1.5;
+        _p.x += -out.z * (m.j - 0.5) * 2; _p.z += out.x * (m.j - 0.5) * 2;
+        fogs.put(i, _p, 1.4 + u * 2.5, tint, 0.14 * Math.sin(Math.PI * u));
+      });
+      fogs.commit(16);
     });
   }
 
-  return { anim, noAO };
+  return { anim };
 }
 
 /* ---------- koi body: a swept ellipse with fins, color patterns baked in ---------- */

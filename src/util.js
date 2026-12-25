@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { patch } from './materials.js';
 
 /* =========================================================
    Math, seeded random and noise
@@ -83,6 +84,35 @@ export function prep(geo, color, jit = 0, r = Math.random, mult = 1) {
   return g;
 }
 
+/* share the vertices that are identical in position, normal and color (compared bit by bit) */
+function weld(geo) {
+  const src = ['position', 'normal', 'color'].map(k => new Uint32Array(geo.attributes[k].array.buffer, geo.attributes[k].array.byteOffset, geo.attributes[k].array.length));
+  const n = src[0].length / 3, index = new Uint32Array(n), first = new Uint32Array(n);
+  let size = 1; while (size < n * 2) size *= 2;
+  const table = new Int32Array(size).fill(-1), mask = size - 1;
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    let h = 0;
+    for (const a of src) for (let k = 0; k < 3; k++) { h = Math.imul(h ^ a[i * 3 + k], 0x9E3779B1); h ^= h >>> 15; }
+    let s = h & mask, j;
+    while ((j = table[s]) !== -1) {
+      const o = first[j] * 3, p = i * 3;
+      if (src.every(a => a[o] === a[p] && a[o + 1] === a[p + 1] && a[o + 2] === a[p + 2])) break;
+      s = (s + 1) & mask;
+    }
+    if (j === -1) { j = table[s] = m; first[m++] = i; }
+    index[i] = j;
+  }
+  const out = new THREE.BufferGeometry();
+  for (const k of ['position', 'normal', 'color']) {
+    const a = geo.attributes[k].array, b = new Float32Array(m * 3);
+    for (let i = 0; i < m; i++) { const o = first[i] * 3; b[i * 3] = a[o]; b[i * 3 + 1] = a[o + 1]; b[i * 3 + 2] = a[o + 2]; }
+    out.setAttribute(k, new THREE.BufferAttribute(b, 3));
+  }
+  out.setIndex(new THREE.BufferAttribute(m > 65535 ? index : new Uint16Array(index), 1));
+  return out;
+}
+
 export class Bucket {
   constructor() { this.groups = new Map(); }
   add(key, geo, matrix, color, jit = 0.05, r = Math.random, mult = 1) {
@@ -96,7 +126,7 @@ export class Bucket {
     const out = {};
     for (const [key, list] of this.groups) {
       if (!list.length) continue;
-      const geo = mergeGeometries(list);
+      const geo = weld(mergeGeometries(list));
       const m = new THREE.Mesh(geo, mats[key]);
       m.castShadow = !noShadow.includes(key);
       m.receiveShadow = true;
@@ -221,21 +251,21 @@ export function mossify(g, amount = 0.6, seed = 0, offset = new THREE.Vector3())
    ========================================================= */
 export const uTime = { value: 0 };
 export function windify(mat, { amp = 0.06, y0 = 0, y1 = 4, freq = 10, instanced = true } = {}) {
-  mat.onBeforeCompile = sh => {
+  // the sway is added in world space, after the instance matrix: no per-vertex inverse
+  return patch(mat, 'wind' + amp + y0 + y1 + freq + instanced, sh => {
     sh.uniforms.uTime = uTime;
-    sh.vertexShader = 'uniform float uTime;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+    sh.vertexShader = '#define WIND\nuniform float uTime;\n' + sh.vertexShader.replace('#include <project_vertex>', `
+      vec4 windPos = ${instanced ? 'modelMatrix * instanceMatrix' : 'modelMatrix'} * vec4(transformed, 1.0);
       {
-        ${instanced ? 'mat4 im = modelMatrix * instanceMatrix;' : 'mat4 im = modelMatrix;'}
-        vec4 wp = im * vec4(transformed, 1.0);
-        float k = clamp((wp.y - ${y0.toFixed(2)}) / ${(y1 - y0).toFixed(2)}, 0.0, 1.0); k *= k;
-        float ph = dot(wp.xz, vec2(0.37, 0.23));
+        float k = clamp((windPos.y - ${y0.toFixed(2)}) / ${(y1 - y0).toFixed(2)}, 0.0, 1.0); k *= k;
+        float ph = dot(windPos.xz, vec2(0.37, 0.23));
         float w = sin(uTime * ${(TAU * freq / T).toFixed(5)} + ph) + 0.45 * sin(uTime * ${(TAU * freq * 2 / T).toFixed(5)} + ph * 1.9 + 1.3);
-        vec3 off = vec3(w, 0.0, w * 0.55) * ${amp.toFixed(3)} * k;
-        transformed += inverse(mat3(im)) * off;
-      }`);
-  };
-  mat.customProgramCacheKey = () => 'wind' + amp + y0 + y1 + freq + instanced;
-  return mat;
+        windPos.xyz += vec3(w, 0.0, w * 0.55) * ${amp.toFixed(3)} * k;
+      }
+      vec4 mvPosition = viewMatrix * windPos;
+      gl_Position = projectionMatrix * mvPosition;`)
+      .replace('#include <worldpos_vertex>', 'vec4 worldPosition = windPos;');
+  });
 }
 
 /* soft round sprite texture */
@@ -254,31 +284,53 @@ export function softDot(size = 64, stops = [[0, 'rgba(255,255,255,1)'], [0.4, 'r
    Surface detail without geometry: tiny florets / needles drawn
    in the fragment shader (noise-bumped normals + speckles)
    ========================================================= */
+/* tiling value noise, 16 cells wide: r = noise, gba = its central difference (±0.35 cells) */
+let noiseTex = null;
+function noise3D() {
+  if (noiseTex) return noiseTex;
+  const S = 64, C = 16, K = S / C, n = new Float32Array(S ** 3), data = new Uint8Array(S ** 3 * 4);
+  const R = rng(77), cell = Float32Array.from({ length: C ** 3 }, () => R());
+  const at = (x, y, z) => cell[(z % C) * C * C + (y % C) * C + (x % C)];
+  for (let z = 0, i = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++, i++) {
+    const X = Math.floor(x / K), Y = Math.floor(y / K), Z = Math.floor(z / K);
+    const s = v => v * v * (3 - 2 * v), u = s(x / K - X), v = s(y / K - Y), w = s(z / K - Z);
+    n[i] = lerp(
+      lerp(lerp(at(X, Y, Z), at(X + 1, Y, Z), u), lerp(at(X, Y + 1, Z), at(X + 1, Y + 1, Z), u), v),
+      lerp(lerp(at(X, Y, Z + 1), at(X + 1, Y, Z + 1), u), lerp(at(X, Y + 1, Z + 1), at(X + 1, Y + 1, Z + 1), u), v), w);
+  }
+  const N = (x, y, z) => n[((z + S) % S) * S * S + ((y + S) % S) * S + ((x + S) % S)];
+  const e = 0.35 * K, e0 = Math.floor(e), ef = e - e0;
+  for (let z = 0, i = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++, i++) {
+    const d = (a, b, c) => lerp(N(x + a * e0, y + b * e0, z + c * e0), N(x + a * (e0 + 1), y + b * (e0 + 1), z + c * (e0 + 1)), ef);
+    data[i * 4] = n[i] * 255;
+    data[i * 4 + 1] = (d(1, 0, 0) - d(-1, 0, 0)) * 127.5 + 127.5;
+    data[i * 4 + 2] = (d(0, 1, 0) - d(0, -1, 0)) * 127.5 + 127.5;
+    data[i * 4 + 3] = (d(0, 0, 1) - d(0, 0, -1)) * 127.5 + 127.5;
+  }
+  const t = noiseTex = new THREE.Data3DTexture(data, S, S, S);
+  t.wrapS = t.wrapT = t.wrapR = THREE.RepeatWrapping;
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+}
+
 export function detailify(mat, { freq = 30, bump = 0.55, tint = 0.3, speck = 0.0, speckColor = [1, 1, 1], instanced = true } = {}) {
-  const prev = mat.onBeforeCompile;
-  mat.onBeforeCompile = (sh, r) => {
-    if (prev) prev(sh, r);
-    sh.vertexShader = 'varying vec3 vWP;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
-      vWP = (modelMatrix * ${instanced ? 'instanceMatrix *' : ''} vec4(transformed, 1.0)).xyz;`);
-    sh.fragmentShader = `varying vec3 vWP;
-      float dH3(vec3 p){ return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
-      float dN3(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
-        return mix(mix(mix(dH3(i), dH3(i + vec3(1,0,0)), f.x), mix(dH3(i + vec3(0,1,0)), dH3(i + vec3(1,1,0)), f.x), f.y),
-                   mix(mix(dH3(i + vec3(0,0,1)), dH3(i + vec3(1,0,1)), f.x), mix(dH3(i + vec3(0,1,1)), dH3(i + vec3(1,1,1)), f.x), f.y), f.z); }
-      ` + sh.fragmentShader
+  return patch(mat, 'detail' + freq + bump + tint + speck, sh => {
+    sh.uniforms.tNoise3 = { value: noise3D() };
+    sh.vertexShader = 'varying vec3 vWP;\n' + sh.vertexShader.replace('#include <fog_vertex>', `#include <fog_vertex>
+      #ifdef WIND
+        vWP = windPos.xyz;
+      #else
+        vWP = (modelMatrix * ${instanced ? 'instanceMatrix *' : ''} vec4(transformed, 1.0)).xyz;
+      #endif`);
+    sh.fragmentShader = ('varying vec3 vWP; uniform highp sampler3D tNoise3;\n' + sh.fragmentShader)
       .replace('#include <color_fragment>', `#include <color_fragment>
-        vec3 dP = vWP * ${freq.toFixed(1)};
-        float dn = dN3(dP), dn2 = dN3(dP * 2.3 + 7.0);
+        vec3 dP = vWP * ${(freq / 16).toFixed(5)};
+        vec4 dT = texture(tNoise3, dP);
+        float dn = dT.r, dn2 = texture(tNoise3, dP * 2.3 + 0.4375).r;
         diffuseColor.rgb *= mix(1.0 - ${tint.toFixed(2)}, 1.0 + ${(tint * 0.5).toFixed(2)}, dn * 0.7 + dn2 * 0.3);
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(${speckColor.map(v => v.toFixed(2)).join(',')}), smoothstep(0.42, 0.62, dn2 * dn) * ${speck.toFixed(2)});`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          vec3 q = vWP * ${freq.toFixed(1)}; float e = 0.35;
-          vec3 g = vec3(dN3(q + vec3(e,0,0)) - dN3(q - vec3(e,0,0)), dN3(q + vec3(0,e,0)) - dN3(q - vec3(0,e,0)), dN3(q + vec3(0,0,e)) - dN3(q - vec3(0,0,e)));
-          normal = normalize(normal - (viewMatrix * vec4(g, 0.0)).xyz * ${bump.toFixed(2)});
-        }`);
-  };
-  const prevKey = mat.customProgramCacheKey ? mat.customProgramCacheKey.bind(mat) : () => '';
-  mat.customProgramCacheKey = () => prevKey() + 'detail' + freq + bump + tint + speck;
-  return mat;
+        normal = normalize(normal - (viewMatrix * vec4(dT.gba * 2.0 - 1.0, 0.0)).xyz * ${bump.toFixed(2)});`);
+  });
 }

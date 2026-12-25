@@ -17,9 +17,14 @@ An animated floating island at blue hour, built with [Three.js](https://threejs.
 
 - `?t=12` freezes the scene at second 12 of the loop
 - `?video` hides the interface and orbits on a fixed 60 s path, so a 60 s recording loops seamlessly
-- `?q=low` turns off ambient occlusion and MSAA and uses smaller shadows, for slower machines
+- `?q=low` turns off ambient occlusion, uses smaller shadows and less grass, for slower machines
+- `?q=high` adds 4x MSAA, for captures
 
 All animation is a function of a 30 s loop time: petals, koi, fireflies, cranes, water, smoke and the shishi-odoshi all repeat exactly.
+
+## Performance
+
+Nothing that lights the scene moves, so the shadow map is drawn once and most of the light is baked at load. The scene is drawn a single time per frame, foliage switches to lighter geometry when it is far, and petals, koi and wind move in the vertex shader. If frames are still missed, the drawing resolution goes down on its own and comes back later.
 
 ## Run locally
 
@@ -34,6 +39,10 @@ python3 -m http.server
 - `src/flora.js`: cherries, maples, pines, bamboo, azaleas, rocks, grass and fallen petals
 - `src/build.js`: pagoda, torii, stairs, bridge, tea house, lanterns, zen garden and shishi-odoshi
 - `src/life.js`: falling petals, koi, lily pads, fireflies, cranes, incense smoke, ripples and spray
-- `src/main.js`: renderer, lights, sky, post-processing (GTAO, bloom, tilt-shift) and the loop
+- `src/light.js`, `src/shadow.js`: the lights, and what is baked from them at load (shadow map, lamps, light of the small instances)
+- `src/materials.js`: the shared materials
+- `src/post.js`: the frame pipeline (ambient occlusion, bloom, FXAA, tilt-shift)
+- `src/puffs.js`: batched soft sprites for clouds, smoke and mist
+- `src/main.js`: renderer, sky, adaptive resolution and the loop
 
 Made by [@AndresA_Dev](https://x.com/AndresA_Dev).

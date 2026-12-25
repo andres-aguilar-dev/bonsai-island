@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { TAU, clamp, lerp, smooth, rng, fbm, vnoise, gauss, Bucket, M, taperTube, blobGeo, mossify, windify, detailify } from './util.js';
+import { matte, baked } from './materials.js';
 import {
   H, edgeR, CHERRIES, PINES, MAPLES, BAMBOO, POND, pondF, pondR, WATER_Y, STREAM_PTS, polyDist, clearAt, slopeAt,
   HILL, PATH_STEP, PATH_VIEW, PATH_POND, hillLocal, fromHill, STAIR, TORII_S, TEA, ZEN,
@@ -36,6 +37,15 @@ export function petalGeo() { // single petal lying in XZ
   g.computeVertexNormals();
   return g;
 }
+/* light stand-ins for a blossom and a petal a few pixels wide: same area, same facing */
+const flowerFar = () => new THREE.BufferGeometry()
+  .setAttribute('position', new THREE.Float32BufferAttribute([0, 1, 2, 3, 4].flatMap(i => [Math.cos(i / 5 * TAU) * 0.86, Math.sin(i / 5 * TAU) * 0.86, 0.12]), 3))
+  .setAttribute('normal', new THREE.Float32BufferAttribute(Array(5).fill([0, 0, 1]).flat(), 3))
+  .setIndex([0, 1, 2, 0, 2, 3, 0, 3, 4]);
+const petalFar = () => new THREE.BufferGeometry()
+  .setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0.5, 0.36, 0.03, 0, 0, 0, -0.5, -0.36, 0.03, 0], 3))
+  .setAttribute('normal', new THREE.Float32BufferAttribute(Array(4).fill([0, 1, 0]).flat(), 3))
+  .setIndex([0, 1, 2, 0, 2, 3]);
 function bladeTuft({ blades = 8, h = 0.22, w = 0.028, lean = 0.45, seed = 1, segs = 3 } = {}) {
   const R = rng(seed), pos = [], col = [], idx = [];
   for (let b = 0; b < blades; b++) {
@@ -48,7 +58,7 @@ function bladeTuft({ blades = 8, h = 0.22, w = 0.028, lean = 0.45, seed = 1, seg
       pos.push(cx + px * ww, cy, cz + pz * ww, cx - px * ww, cy, cz - pz * ww);
       const k = lerp(0.42, 1.05, u);
       col.push(k, k, k, k, k, k);
-      if (i) { const a = base + (i - 1) * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+      if (i) { const a = base + (i - 1) * 2; idx.push(a, a + 1, a + 2); if (segs > 1) idx.push(a + 1, a + 3, a + 2); }
     }
   }
   const g = new THREE.BufferGeometry();
@@ -65,16 +75,52 @@ function bladeTuft({ blades = 8, h = 0.22, w = 0.028, lean = 0.45, seed = 1, seg
 const _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _p = new THREE.Vector3(), _e = new THREE.Euler();
 const Z = new THREE.Vector3(0, 0, 1);
 function mat4(p, q, s) { return new THREE.Matrix4().compose(p, q, s); }
-function inst(scene, geo, mat, list, { cast = true } = {}) {
+const white = geo => {
   if (!geo.attributes.color) geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count * 3).fill(1), 3));
-  const m = new THREE.InstancedMesh(geo, mat, list.length);
-  list.forEach((it, i) => { m.setMatrixAt(i, it.m); m.setColorAt(i, it.c); });
-  m.instanceMatrix.needsUpdate = true;
-  if (m.instanceColor) m.instanceColor.needsUpdate = true;
-  m.castShadow = cast; m.receiveShadow = true;
-  m.computeBoundingSphere();
-  scene.add(m);
-  return m;
+  return geo;
+};
+/* Instances are split in square tiles so each one is culled and picks its detail on its own.
+   `far` is the light geometry, used while a tile is drawn under `px` pixels per world unit. */
+function inst(scene, geo, mat, list, { cast = true, far = null, px = 95, tile = 9, lods = null } = {}) {
+  white(geo); if (far) white(far);
+  const tiles = new Map(), out = new THREE.Group();
+  for (const it of list) {
+    const key = tile ? Math.floor((it.m.elements[12] + 13.5) / tile) + '_' + Math.floor((it.m.elements[14] + 13.5) / tile) : 0;
+    if (!tiles.has(key)) tiles.set(key, []);
+    tiles.get(key).push(it);
+  }
+  for (const part of tiles.values()) {
+    // each tile has its own geometry shells (shared buffers) to hang the baked light on
+    const shell = g => { const s = new THREE.BufferGeometry().setIndex(g.index); for (const k in g.attributes) s.setAttribute(k, g.attributes[k]); return s; };
+    const near = shell(geo), light = far && shell(far);
+    const m = new THREE.InstancedMesh(near, mat, part.length);
+    m.userData.geos = far ? [near, light] : [near];
+    part.forEach((it, i) => { m.setMatrixAt(i, it.m); m.setColorAt(i, it.c); });
+    m.castShadow = cast; m.receiveShadow = true;
+    m.computeBoundingSphere();
+    m.boundingSphere.radius += 0.3; // room for the wind
+    if (far) lods.push({ mesh: m, near, far: light, px });
+    out.add(m);
+  }
+  scene.add(out);
+  return out;
+}
+
+/* Blossoms that sit inside the solid core of a foliage puff can never be seen: drop them. */
+function dropBuried(flowers, puffs) {
+  const CELL = 0.8, grid = new Map(), p = new THREE.Vector3(), q = new THREE.Vector3(), at = v => Math.floor(v / CELL);
+  for (const { m } of puffs) {
+    const it = { inv: m.clone().invert() }, [x, y, z] = m.elements.slice(12), r = m.getMaxScaleOnAxis();
+    for (let i = at(x - r); i <= at(x + r); i++) for (let j = at(y - r); j <= at(y + r); j++) for (let k = at(z - r); k <= at(z + r); k++) {
+      const key = i + ',' + j + ',' + k;
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push(it);
+    }
+  }
+  return flowers.filter(f => {
+    p.setFromMatrixPosition(f.m);
+    return !grid.get(at(p.x) + ',' + at(p.y) + ',' + at(p.z))?.some(o => q.copy(p).applyMatrix4(o.inv).lengthSq() < 0.62 * 0.62);
+  });
 }
 const col = h => new THREE.Color(h);
 const pick = (R, arr) => arr[Math.floor(R() * arr.length)];
@@ -209,9 +255,12 @@ export function buildFlora(scene, mats, { low = false } = {}) {
   {
     const R = rng(55);
     const prof = [];
-    for (let i = 0; i <= 120; i++) {
-      const y = i / 120, node = Math.abs(((y * 11) % 1) - 0.5) > 0.43 ? 1.13 : 1;
-      prof.push(new THREE.Vector2(node * (1 - y * 0.25), y));
+    // a ring only where the profile changes: each internode is a straight tube
+    const ring = (y, node) => prof.push(new THREE.Vector2(node * (1 - y * 0.25), y));
+    for (let i = 0; i <= 11; i++) {
+      const y = i / 11, n = 0.07 / 11, e = 0.0025;
+      if (i) { ring(y - n - e, 1); ring(y - n, 1.13); }
+      if (i < 11) { if (!i) ring(0, 1.13); ring(y + n, 1.13); ring(y + n + e, 1); }
     }
     const culm = new THREE.LatheGeometry(prof, 8);
     culm.deleteAttribute('uv');
@@ -402,28 +451,39 @@ export function buildFlora(scene, mats, { low = false } = {}) {
   /* ---------- build meshes ---------- */
   const out = {};
   out.static = B.build(scene, mats);
-  const fol = (o = {}) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, ...o });
-  const blossomMat = detailify(windify(fol({ emissive: 0x6a1d3c, emissiveIntensity: 0.65 }), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 }), { freq: 26, bump: 0.7, tint: 0.32, speck: 0.85, speckColor: [1.15, 1.05, 1.1] });
-  const mapleMat = detailify(windify(fol({ emissive: 0x220606, emissiveIntensity: 0.5 }), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 }), { freq: 24, bump: 0.7, tint: 0.35, speck: 0.4, speckColor: [0.95, 0.45, 0.2] });
-  const pineMat = detailify(windify(fol(), { amp: 0.025, y0: 0.5, y1: 5, freq: 6 }), { freq: 34, bump: 0.9, tint: 0.4, speck: 0.35, speckColor: [0.35, 0.5, 0.25] });
-  const bushMat = detailify(fol(), { freq: 30, bump: 0.8, tint: 0.35 });
-  const flowerMat = windify(fol({ side: THREE.DoubleSide, emissive: 0x2a1018, emissiveIntensity: 0.5 }), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 });
-  const grassMat = windify(fol({ side: THREE.DoubleSide, roughness: 0.9 }), { amp: 0.05, y0: -1, y1: 1.6, freq: 10 });
-  const fernMat = windify(fol({ side: THREE.DoubleSide }), { amp: 0.04, y0: -1, y1: 1.6, freq: 10 });
-  const culmMat = windify(fol({ roughness: 0.5 }), { amp: 0.16, y0: 0.4, y1: 6.5, freq: 6 });
-  const leafMat = windify(fol({ side: THREE.DoubleSide, roughness: 0.7 }), { amp: 0.16, y0: 0.4, y1: 6.5, freq: 6 });
-  const petalMat = fol({ side: THREE.DoubleSide, emissive: 0x2a1018, emissiveIntensity: 0.5 });
+  const blossomMat = detailify(windify(matte({ emissive: 0x6a1d3c, emissiveIntensity: 0.65 }), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 }), { freq: 26, bump: 0.7, tint: 0.32, speck: 0.85, speckColor: [1.15, 1.05, 1.1] });
+  const mapleMat = detailify(windify(matte({ emissive: 0x220606, emissiveIntensity: 0.5 }), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 }), { freq: 24, bump: 0.7, tint: 0.35, speck: 0.4, speckColor: [0.95, 0.45, 0.2] });
+  const pineMat = detailify(windify(matte(), { amp: 0.025, y0: 0.5, y1: 5, freq: 6 }), { freq: 34, bump: 0.9, tint: 0.4, speck: 0.35, speckColor: [0.35, 0.5, 0.25] });
+  const bushMat = detailify(matte(), { freq: 30, bump: 0.8, tint: 0.35 });
+  const flowerMat = windify(baked({ emissive: 0x2a1018, emissiveIntensity: 0.5 }, 'faceZ'), { amp: 0.05, y0: 0.5, y1: 5, freq: 8 });
+  const grassMat = windify(baked(), { amp: 0.05, y0: -1, y1: 1.6, freq: 10 });
+  const fernMat = windify(baked(), { amp: 0.04, y0: -1, y1: 1.6, freq: 10 });
+  const culmMat = windify(matte(), { amp: 0.16, y0: 0.4, y1: 6.5, freq: 6 });
+  const leafMat = windify(baked(), { amp: 0.16, y0: 0.4, y1: 6.5, freq: 6 });
+  const petalMat = baked({ emissive: 0x2a1018, emissiveIntensity: 0.5 });
 
-  out.blossom = inst(scene, blossomBlob, blossomMat, lists.blossom);
-  out.maple = inst(scene, blossomBlob, mapleMat, lists.maple);
-  out.pine = inst(scene, pineBlob, pineMat, lists.pine);
-  out.bush = inst(scene, bushBlob, bushMat, lists.bush);
-  out.flower = inst(scene, flower, flowerMat, lists.flower, { cast: false });
-  out.grass = inst(scene, bladeTuft({ blades: 8, h: 0.24, seed: 3, segs: 2 }), grassMat, lists.grass, { cast: false });
-  out.fern = inst(scene, bladeTuft({ blades: 7, h: 0.55, w: 0.05, lean: 0.9, seed: 8, segs: 5 }), fernMat, lists.fern, { cast: false });
-  out.culm = inst(scene, lists.culmGeo, culmMat, lists.culm);
-  out.leaf = inst(scene, lists.leafGeo, leafMat, lists.leaf);
-  out.petal = inst(scene, petal, petalMat, lists.petal, { cast: false });
+  lists.flower = dropBuried(lists.flower, lists.blossom.concat(lists.maple, lists.bush));
+  const lods = out.lods = [], blobFar = blobGeo({ detail: 1, amp: 0.26, freq: 2.6, amp2: 0.16, freq2: 8, seed: 2, dark: 0.6 });
+  out.blossom = inst(scene, blossomBlob, blossomMat, lists.blossom, { far: blobFar, lods });
+  out.maple = inst(scene, blossomBlob, mapleMat, lists.maple, { far: blobFar, lods });
+  out.pine = inst(scene, pineBlob, pineMat, lists.pine, { tile: 0 });
+  out.bush = inst(scene, bushBlob, bushMat, lists.bush, { tile: 0 });
+  out.flower = inst(scene, flower, flowerMat, lists.flower, { cast: false, far: flowerFar(), px: 130, lods });
+  out.grass = inst(scene, bladeTuft({ blades: 8, h: 0.24, seed: 3, segs: 2 }), grassMat, lists.grass, { cast: false, far: bladeTuft({ blades: 8, h: 0.24, seed: 3, segs: 1 }), px: 80, lods });
+  out.fern = inst(scene, bladeTuft({ blades: 7, h: 0.55, w: 0.05, lean: 0.9, seed: 8, segs: 5 }), fernMat, lists.fern, { cast: false, tile: 0 });
+  out.culm = inst(scene, lists.culmGeo, culmMat, lists.culm, { tile: 0 });
+  out.leaf = inst(scene, lists.leafGeo, leafMat, lists.leaf, { tile: 0 });
+  out.petal = inst(scene, petal, petalMat, lists.petal, { cast: false, far: petalFar(), px: 130, lods });
+  // called once per frame with the drawing height in pixels
+  const c = new THREE.Vector3();
+  out.updateLod = (camera, height) => {
+    const k = height / (2 * Math.tan(camera.fov * Math.PI / 360));
+    for (const l of lods) {
+      const s = l.mesh.boundingSphere, d = Math.max(camera.near, c.copy(s.center).distanceTo(camera.position) - s.radius);
+      const near = k / d > l.px * (l.mesh.geometry === l.near ? 0.94 : 1.06); // hysteresis, no flicker at the border
+      l.mesh.geometry = near ? l.near : l.far;
+    }
+  };
   out.counts = Object.fromEntries(Object.entries(lists).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.length]));
   return out;
 }
